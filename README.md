@@ -1,10 +1,24 @@
 # VLFM 选择性停止与导航恢复
 
-在 HM3D ObjectNav 中，机器人第一次准备停车时，怎样判断继续行动是否值得？我们让同一起点分别执行 VLFM 本地复现（A）和冻结策略（B），同时记录多救了多少次、损失了多少次、路径多长。
+给机器人一个类别，比如“沙发”，它要在陌生室内找到目标并主动停车。[VLFM](https://arxiv.org/abs/2312.03275) 用视觉语言模型挑选探索方向，发现候选后走向地图中的目标点。但认错物体、选错位置或探索耗尽，都可能让机器人停错地方。
 
-**主线版本为 N1 + 重拟合 VGH + S。** 每回合最多干预一次，沿用 500 个动作的总预算。VGH 只负责判断是否重搜。
+**我们的研究问题是，机器人第一次准备停车时，继续行动是否值得？** 在相同的 500 个动作预算内，每回合最多干预一次。比较同一起点的 VLFM 本地复现（A）和冻结策略（B），同时看挽回、误伤和路径代价。
 
-## 先看结果
+## 第一次看这个项目
+
+1. [用找沙发的例子认识 VLFM](baseline/README.md)，从建图读到原策略为什么停车。
+2. 把[原版动作循环](baseline/vlfm/policy/base_objectnav_policy.py#L120-L151)和[接入后的动作循环](integration/overlay/vlfm/policy/base_objectnav_policy.py#L126-L174)并排读。两个文件都是完整源码，直接打开即可。
+3. [查看我们的决策细节](docs/method.md)或运行下方 CPU 示例。仅看代码和复算指标，一次拉取就够了。
+
+| 第一次准备停止时 | 冻结版如何处理 | 关键代码 |
+|---|---|---|
+| 找到目标，另有多次观测支持的备选点 | **N1 换点**。备选检测分更高才改追，否则保留停车 | [生成备选](recovery/geometry.py#L49) · [比较分数](recovery/policy.py#L32) |
+| 没有合格备选，原目标来源唯一且有足够支持点 | **VGH 判断是否执行 R0 重搜**。预测挽回概率高于损失概率时，排除当前局部候选后继续导航 | [收益预测](recovery/head.py#L94) · [重搜执行](recovery/observer.py#L426) |
+| 探索要结束，当前目标地图为空 | **S 回访**。把历史检测投影到地图，在有效候选中按置信度选点回访 | [记录候选](recovery/tape.py#L63) · [回访控制](recovery/history.py#L67) |
+
+三个入口互斥。VGH 是其中唯一根据本项目配对数据训练的判据。未满足条件时保留原策略的动作。
+
+## 复算实验结果
 
 ```bash
 git clone https://github.com/blackironm/vlfm-stop-recovery.git
@@ -12,7 +26,7 @@ cd vlfm-stop-recovery
 python evaluate.py
 ```
 
-Python 3.10 及以上即可从[匿名逐起点表](results/episodes.csv)复算，无需显卡、仿真器或外部数据。
+Python 3.10 及以上即可从[匿名逐起点表](results/episodes.csv)和 [G2 重搜记录](results/g2_resweep.csv)复算，无需显卡或仿真器。SR 是任务成功率，SPL 在成功的基础上考虑实际路径相对最短路径的效率，越高越好。
 
 | 比较范围 | A 成功率 | B 成功率 | 挽回 / 损失 | SR 变化，百分点 | SPL，A → B |
 |---|---:|---:|---:|---:|---:|
@@ -24,7 +38,7 @@ Python 3.10 及以上即可从[匿名逐起点表](results/episodes.csv)复算�
 
 两个限制会影响结论。四组共享 20 个验证场景，部分任务曾用于开发。同期 48 次净增中，沙发贡献 32 次。另在 G2 固定 N1 和 S、复用同起点实测路线时，VGH 成功 290 次，简单余点规则 M 成功 291 次。现有结果支持整套系统提高这批任务的成功率，尚未证明学习判据稳定优于简单规则。
 
-## 再看决策
+## 在 CPU 上看决策
 
 ```bash
 python -m pip install -r requirements.txt
@@ -35,11 +49,10 @@ python -m unittest discover -s tests -v
 
 `demo.py` 用合成的候选、几何量和视觉向量调用实际冻结权重，展示换点、保留停车、重搜、回访。`--bootstrap` 增加按场景重抽的区间。以上命令均可在 CPU 上运行。
 
-| 想看什么 | 从哪里读 |
-|---|---|
-| 首次拟停时如何决策 | [目标导航分流](recovery/policy.py) · [空图探索回访](recovery/history.py) |
-| 替代点怎样产生，重搜怎样执行 | [候选筛选](recovery/geometry.py) · [来源绑定及动作执行](recovery/observer.py) |
-| 学习目标、特征和冻结参数 | [方法与证据](docs/method.md) · [拟合代码](train_head.py) · [三分类读出](recovery/head.py) |
-| 如何接到原导航程序 | [接入说明](integration/README.md) · [VLFM 补丁](integration/vlfm.patch) · [视觉编码](integration/encoder.py) |
+## 阅读源码与运行仿真
 
-这是供组内审阅的精简仓库。包含主线源码、小型决策头及结果复算所需的两张表。HM3D 场景、原始轨迹和图像、训练样本、大模型及服务器调度留在各自的实验环境中。整理后的接入补丁已在指定上游版本上检查，尚未用这份独立仓库重新运行 Habitat 全流程。
+- [上游仿真源码](baseline/)含 [Habitat 入口](baseline/vlfm/run.py)、建图、感知、策略、控制器和配置。上游出处及许可证见[中文导读](baseline/README.md)。
+- [改动对照与接入说明](integration/README.md)列出两个接入文件的原版、改版和差异。运行 `python integration/prepare.py` 可离线生成两套独立源码目录，无需手动打补丁。
+- [学习目标和特征](docs/method.md)对应[拟合代码](train_head.py)、[前景视觉编码](integration/encoder.py)和[冻结权重](recovery/single_head.npz)。部署使用重拟合 VGH。
+
+仓库供组内审阅。完整仿真另需 Habitat、合法取得的 HM3D 场景与任务、感知服务和外部模型权重。训练样本、原始轨迹图像及服务器调度未分发。整理后的独立源码尚未重新运行 GPU 端到端导航。
