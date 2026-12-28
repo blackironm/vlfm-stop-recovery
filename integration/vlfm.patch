@@ -1,0 +1,164 @@
+--- a/vlfm/policy/base_objectnav_policy.py
++++ b/vlfm/policy/base_objectnav_policy.py
+@@ -10,6 +10,8 @@
+ from hydra.core.config_store import ConfigStore
+ from torch import Tensor
+ 
++from recovery.observer import NativeObserver
++from recovery.history import History
+ from vlfm.mapping.object_point_cloud_map import ObjectPointCloudMap
+ from vlfm.mapping.obstacle_map import ObstacleMap
+ from vlfm.obs_transformers.utils import image_resize
+@@ -77,6 +79,8 @@
+         self._non_coco_threshold = non_coco_threshold
+ 
+         self._num_steps = 0
++        self._native_observer = NativeObserver()
++        self._recovery = History()
+         self._did_reset = False
+         self._last_goal = np.zeros(2)
+         self._done_initializing = False
+@@ -97,6 +101,8 @@
+         self._object_map.reset()
+         self._last_goal = np.zeros(2)
+         self._num_steps = 0
++        self._native_observer = NativeObserver()
++        self._recovery = History()
+         self._done_initializing = False
+         self._called_stop = False
+         if self._compute_frontiers:
+@@ -119,6 +125,7 @@
+         """
+         self._pre_step(observations, masks)
+ 
++        self._native_observer.start(self)
+         object_map_rgbd = self._observations_cache["object_map_rgbd"]
+         detections = [
+             self._update_object_map(rgb, depth, tf, min_depth, max_depth, fx, fy)
+@@ -127,7 +134,14 @@
+         robot_xy = self._observations_cache["robot_xy"]
+         goal = self._get_target_object_location(robot_xy)
+ 
+-        if not self._done_initializing:  # Initialize
++        self._native_observer.selected(self, goal)
++        if self._recovery.route is not None:
++            mode = "s_navigate"
++            pointnav_action = self._recovery.follow(self)
++        elif self._native_observer.choice_goal is not None:
++            mode = "n1_navigate"
++            pointnav_action = self._native_observer.follow_choice(self)
++        elif not self._done_initializing:  # Initialize
+             mode = "initialize"
+             pointnav_action = self._initialize()
+         elif goal is None:  # Haven't found target object yet
+@@ -137,11 +151,21 @@
+             mode = "navigate"
+             pointnav_action = self._pointnav(goal[:2], stop=True)
+ 
++        # Observe the native STOP before any decision, then commit just the returned action.
++        self._recovery.record(self, mode, pointnav_action, goal)
++        if mode == "navigate":
++            pointnav_action, mode, goal = self._native_observer.native_offer(
++                self, observations, mode, pointnav_action, goal
++            )
++        if mode == "explore":
++            pointnav_action, mode = self._recovery.intercept(self, mode, pointnav_action, goal)
+         action_numpy = pointnav_action.detach().cpu().numpy()[0]
+         if len(action_numpy) == 1:
+             action_numpy = action_numpy[0]
+         print(f"Step: {self._num_steps} | Mode: {mode} | Action: {action_numpy}")
++        self._native_observer.action(self, mode, action_numpy)
+         self._policy_info.update(self._get_policy_info(detections[0]))
++        self._policy_info["action_stop"] = bool(int(action_numpy) == 0) if np.ndim(action_numpy) == 0 else None
+         self._num_steps += 1
+ 
+         self._observations_cache = {}
+@@ -169,10 +193,12 @@
+         raise NotImplementedError
+ 
+     def _get_target_object_location(self, position: np.ndarray) -> Union[None, np.ndarray]:
++        if self._native_observer.r0_active is not None:
++            return self._native_observer.filtered_query(self, position)
+         if self._object_map.has_object(self._target_object):
+-            return self._object_map.get_best_object(self._target_object, position)
+-        else:
+-            return None
++            goal = self._object_map.get_best_object(self._target_object, position)
++            return goal if len(goal) else None
++        return None
+ 
+     def _get_policy_info(self, detections: ObjectDetections) -> Dict[str, Any]:
+         if self._object_map.has_object(self._target_object):
+@@ -228,6 +254,8 @@
+             if has_coco
+             else self._object_detector.predict(img, caption=self._non_coco_caption)
+         )
++        # S can use task detections below the map submission threshold.
++        self._recovery.capture(self, img, detections, has_coco and not has_non_coco)
+         detections.filter_by_class(target_classes)
+         det_conf_threshold = self._coco_threshold if has_coco else self._non_coco_threshold
+         detections.filter_by_conf(det_conf_threshold)
+@@ -319,6 +347,7 @@
+         for idx in range(len(detections.logits)):
+             bbox_denorm = detections.boxes[idx] * np.array([width, height, width, height])
+             object_mask = self._mobile_sam.segment_bbox(rgb, bbox_denorm.tolist())
++            self._native_observer.detection(self, detections, idx, bbox_denorm, object_mask)
+ 
+             # If we are using vqa, then use the BLIP2 model to visually confirm whether
+             # the contours are actually correct.
+@@ -345,6 +374,7 @@
+                 fx,
+                 fy,
+             )
++            self._native_observer.inserted(self, idx)
+ 
+         cone_fov = get_fov(fx, depth.shape[1])
+         self._object_map.update_explored(tf_camera_to_episodic, max_depth, cone_fov)
+--- a/vlfm/mapping/object_point_cloud_map.py
++++ b/vlfm/mapping/object_point_cloud_map.py
+@@ -1,6 +1,6 @@
+ # Copyright (c) 2023 Boston Dynamics AI Institute LLC. All rights reserved.
+ 
+-from typing import Dict, Union
++from typing import Dict, Optional, Sequence, Union
+ 
+ import cv2
+ import numpy as np
+@@ -74,9 +74,36 @@
+         else:
+             self.clouds[object_name] = global_cloud
+ 
+-    def get_best_object(self, target_class: str, curr_position: np.ndarray) -> np.ndarray:
++    def get_best_object(
++        self,
++        target_class: str,
++        curr_position: np.ndarray,
++        excluded_xy: Optional[Sequence[np.ndarray]] = None,
++        exclusion_radius: float = 0.0,
++    ) -> np.ndarray:
+         target_cloud = self.get_target_cloud(target_class)
++        if excluded_xy is not None:
++            excluded = np.asarray(excluded_xy, dtype=np.float64)
++            if excluded.size:
++                excluded = excluded.reshape(-1, 2)
++                radius = max(0.0, float(exclusion_radius))
++                distances = np.linalg.norm(
++                    target_cloud[:, :2, None] - excluded.T[None, :, :],
++                    axis=1,
++                )
++                target_cloud = target_cloud[np.all(distances > radius, axis=1)]
++                if self.last_target_coord is not None:
++                    last = np.asarray(self.last_target_coord, dtype=np.float64)[:2]
++                    if np.any(
++                        np.linalg.norm(excluded - last[None, :], axis=1)
++                        <= radius
++                    ):
++                        # Soft quarantines hide the selected cluster temporarily
++                        # without mutating the stored point cloud.
++                        self.last_target_coord = None
++        if len(target_cloud) == 0:
++            return np.empty((0,), dtype=np.float64)
+ 
+         closest_point_2d = self._get_closest_point(target_cloud, curr_position)[:2]
+ 
+         if self.last_target_coord is None:
